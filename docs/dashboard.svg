@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="416" viewBox="0 0 960 416" role="img" aria-labelledby="title description">
+  <title id="title">cdx status showing two example Codex accounts</title>
+  <desc id="description">The main profile belongs to sam@example.com and has 75 percent left in the five-hour window. Work belongs to dev@example.org and has 50 percent left. The third profile needs a login.</desc>
+  <rect width="960" height="416" rx="18" fill="#0d1724"/>
+  <path d="M0 51H960" stroke="#283850"/>
+  <circle cx="30" cy="26" r="6" fill="#fc817e"/>
+  <circle cx="51" cy="26" r="6" fill="#f1c065"/>
+  <circle cx="72" cy="26" r="6" fill="#67dbac"/>
+  <g font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" font-size="19" fill="#e5efff" xml:space="preserve">
+    <text x="480" y="32" text-anchor="middle" fill="#9cacc3" font-size="16">cdx   /   example session</text>
+    <text x="28" y="92" font-size="22" font-weight="bold"><tspan fill="#65edc7">$ </tspan>cdx status</text>
+    <text x="28" y="126" fill="#a6bbd6">Codex accounts   2/3 signed in   08 Jun 14:30 UTC   * default</text>
+    <text x="28" y="174"><tspan fill="#65edc7" font-weight="bold">* main</tspan>         signed in   Plus  sam@example.com</text>
+    <text x="28" y="205">    5h        <tspan fill="#65edc7">[============----]   75% left</tspan>   <tspan fill="#a6bbd6">Resets 08 Jun 18:00</tspan></text>
+    <text x="28" y="235">    Weekly    <tspan fill="#65edc7">[==========------]   63% left</tspan>   <tspan fill="#a6bbd6">Resets 12 Jun 09:00</tspan></text>
+    <text x="28" y="280"><tspan fill="#93bdff" font-weight="bold">  work</tspan>         signed in   Team  dev@example.org</text>
+    <text x="28" y="311">    5h        <tspan fill="#93bdff">[========--------]   50% left</tspan>   <tspan fill="#a6bbd6">Resets 08 Jun 15:30</tspan></text>
+    <text x="28" y="341">    Weekly    <tspan fill="#93bdff">[==============--]   88% left</tspan>   <tspan fill="#a6bbd6">Resets 14 Jun 12:00</tspan></text>
+    <text x="28" y="386" fill="#a6bbd6">  3            signed out    Run <tspan fill="#e5efff">cdx 3</tspan> to sign in</text>
+  </g>
+</svg>

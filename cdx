@@ -1,0 +1,520 @@
+#!/usr/bin/env -S python3 -I
+"""Use independent Codex logins in different terminal tabs."""
+
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+VERSION = "1.0.0"
+ROOT = Path.home() / ".local/share/cdx"
+ACCOUNTS = ROOT / "accounts"
+STATE = ROOT / "profiles.json"
+COMMANDS = {
+    "add",
+    "login",
+    "logout",
+    "list",
+    "ls",
+    "status",
+    "use",
+    "help",
+    "rename",
+    "remove",
+    "rm",
+}
+HELP = """cdx  •  ChatGPT accounts for the Codex CLI
+
+  cdx main                       Open your original Codex account
+  cdx 2                          Sign in on first use, then open account 2
+  cdx NAME [CODEX_ARGS...]       Launch a named account, e.g. cdx 3 resume
+  cdx list [--no-email]          List logins and the default (*) without limits
+  cdx add [NAME] [--device-auth] Add a name or the next free number from 2
+  cdx rename OLD NEW             Rename a shortcut, e.g. cdx rename 2 work
+  cdx remove NAME                Sign out and remove a shortcut after confirmation
+  cdx use NAME                   Set the default for future cdx launches
+  cdx                            Launch the default
+  cdx status [NAME]              Live limits, plans and local reset times for all or one
+  cdx status --no-email          Hide email addresses for screen sharing
+  cdx status --json              JSON with Unix reset times. Add --email to include emails
+  cdx login NAME [--device-auth] Sign in again
+  cdx logout NAME                Sign out and keep the shortcut
+
+Start with main, 2, 3, 4 and 5. Names can contain letters, numbers, _ and -.
+Rename keeps settings, history and the default. Removal keeps local files
+under ~/.local/share/cdx/accounts. Reusing the name starts a fresh profile.
+The original ~/.codex account can be renamed but cannot be removed.
+Plain codex stays unchanged. Choose the intended account in the browser."""
+
+
+def fail(message):
+    sys.exit(f"cdx: {message}")
+
+
+def validate(name):
+    if name in COMMANDS or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}", name):
+        fail(
+            "Use 1–40 letters, digits, _ or - starting with a letter or digit. Command names are reserved."
+        )
+    return name
+
+
+def create(name):
+    path = ACCOUNTS / name
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        # A renamed or removed profile may still own this directory.
+        path = Path(tempfile.mkdtemp(dir=ACCOUNTS, prefix=name + "-"))
+    (path / "config.toml").write_text(
+        'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n'
+    )
+    return path.name
+
+
+def save(data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, delete=False) as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(f.name, STATE)
+
+
+def load():
+    if STATE.exists():
+        data = json.loads(STATE.read_text())
+        names = data["accounts"]
+        if data["default"] not in names or "main" not in names.values():
+            fail(f"Invalid profile registry at {STATE}.")
+        for name in names:
+            validate(name)
+        return data
+    # Import existing cdx homes once. Removed numbers stay removed.
+    names = {"main": "main"}
+    for path in sorted(ACCOUNTS.iterdir()):
+        if path.is_dir() and not path.is_symlink() and path.name != "main":
+            names[validate(path.name)] = path.name
+    for name in ("2", "3", "4", "5"):
+        if name not in names:
+            names[name] = create(name)
+    old = ROOT / "default"
+    selected = old.read_text().strip() if old.exists() else "main"
+    data = {"default": selected if selected in names else "main", "accounts": names}
+    save(data)
+    return data
+
+
+def environment(key):
+    if key == "main":
+        path = Path.home() / ".codex"
+    else:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key):
+            fail("Invalid account directory.")
+        path = ACCOUNTS / key
+        if path.is_symlink() or not path.is_dir():
+            fail(f"Missing or unsafe account directory: {path}")
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(path)
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"):
+        env.pop(key, None)
+    return env
+
+
+def status(env):
+    p = subprocess.run(
+        ["codex", "--no-daemon", "login", "status"], env=env, capture_output=True, timeout=6
+    )
+    if p.returncode == 0:
+        return "signed in"
+    if b"Not logged in" in (p.stdout + p.stderr).splitlines():
+        return "signed out"
+    return "unknown"
+
+
+def sort_key(name):
+    return (0, int(name)) if name.isdigit() else (1, name.casefold())
+
+
+class UsageError(Exception):
+    """Only user-safe diagnostics, never the raw JSON-RPC error."""
+
+
+def read_usage(env, row, show_email, include_limits):
+    # Talk only to this account's Codex process. No auth file parsing or token copies.
+    proc = subprocess.Popen(
+        ["codex", "--no-daemon", "app-server", "--stdio"],
+        env=env,
+        cwd=Path.home(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    )
+
+    def send(**message):
+        proc.stdin.write(json.dumps(message).encode() + b"\n")
+
+    deadline = time.monotonic() + 15
+
+    def messages():
+        buf = bytearray()
+        while True:
+            wait = deadline - time.monotonic()
+            if wait <= 0 or not select.select([proc.stdout], [], [], wait)[0]:
+                raise UsageError("Usage check timed out")
+            block = os.read(proc.stdout.fileno(), 65536)
+            if not block:
+                raise UsageError("Codex account service stopped")
+            buf.extend(block)
+            if len(buf) > 4 * 1024 * 1024:
+                raise UsageError("Unexpected Codex response")
+            while (end := buf.find(b"\n")) >= 0:
+                line = bytes(buf[:end])
+                del buf[: end + 1]
+                yield json.loads(line)
+
+    responses = messages()
+
+    def request(number, method, params):
+        send(id=number, method=method, params=params)
+        for msg in responses:
+            if msg.get("id") != number or "method" in msg:
+                continue
+            if "error" in msg:
+                detail = str(msg["error"]).lower()
+                if "401" in detail or "unauthorized" in detail or "refresh token" in detail:
+                    raise UsageError(f"Sign in again with cdx login {row['name']}")
+                if "429" in detail:
+                    raise UsageError("Usage checks temporarily throttled")
+                raise UsageError("Usage unavailable. Retry later")
+            return msg["result"]
+
+    try:
+        request(
+            1, "initialize", {"clientInfo": {"name": "cdx", "title": "cdx", "version": VERSION}}
+        )
+        send(method="initialized")
+        account = (request(2, "account/read", {"refreshToken": False})).get("account")
+        if not account:
+            row["login"] = "signed out"
+            return
+        if account.get("type") != "chatgpt":
+            raise UsageError("ChatGPT limits unavailable for this login type")
+        row["plan"] = account.get("planType")
+        if show_email:
+            row["email"] = account.get("email")
+        if not include_limits:
+            return
+        result = request(3, "account/rateLimits/read", {"excludeResetCreditDetails": True})
+        parse_usage(row, result)
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=0.4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+
+
+def parse_usage(row, result):
+    base = result.get("rateLimits") or {}
+    buckets = result.get("rateLimitsByLimitId") or {}
+    if base and (not buckets or (base.get("limitId") or "codex") not in buckets):
+        buckets[base.get("limitId") or "codex"] = base
+    row["ordinary_usage_allowed"] = result.get("ordinaryUsageAllowed")
+    row["reset_credits"] = (result.get("rateLimitResetCredits") or {}).get("availableCount")
+    for key, snapshot in sorted(buckets.items(), key=lambda pair: pair[0] != "codex"):
+        row["plan"] = snapshot.get("planType") or row["plan"]
+        windows = []
+        for slot in ("primary", "secondary"):
+            window = snapshot.get(slot)
+            if window and isinstance(window.get("usedPercent"), (int, float)):
+                used = window["usedPercent"]
+                windows.append(
+                    dict(
+                        slot=slot,
+                        minutes=window.get("windowDurationMins"),
+                        used_percent=used,
+                        left_percent=max(0, 100 - used),
+                        resets_at=window.get("resetsAt"),
+                    )
+                )
+        cap = snapshot.get("individualLimit")
+        if cap and cap.get("limit") != "unlimited" and cap.get("remainingPercent") is not None:
+            windows.append(
+                dict(
+                    slot="spend",
+                    minutes=None,
+                    left_percent=cap["remainingPercent"],
+                    resets_at=cap.get("resetsAt"),
+                )
+            )
+        credits = snapshot.get("credits") or {}
+        row["limits"].append(
+            dict(
+                id=key,
+                windows=windows,
+                credits="unlimited" if credits.get("unlimited") else credits.get("balance"),
+                reached=snapshot.get("rateLimitReachedType"),
+                spend_blocked=snapshot.get("spendControlReached"),
+            )
+        )
+    if not any(
+        b["windows"] or b["credits"] is not None or b["reached"] or b["spend_blocked"]
+        for b in row["limits"]
+    ):
+        row["error"] = "No limits reported"
+
+
+def report_accounts(entries, active, show_email, include_limits):
+    def check(entry):
+        name, key = entry
+        row = dict(
+            name=name, default=name == active, login="unknown", plan=None, limits=[], error=None
+        )
+        try:
+            env = environment(key)
+            row["login"] = status(env)
+            if row["login"] == "signed in" and (include_limits or show_email):
+                read_usage(env, row, show_email, include_limits)
+            elif row["login"] == "unknown":
+                row["error"] = f"Check cdx {name} login status"
+        except UsageError as exc:
+            row["error"] = str(exc)
+        except subprocess.TimeoutExpired:
+            row["error"] = "Login check timed out"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, SystemExit):
+            row["error"] = "Could not read Codex account data"
+        return row
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(check, entries))
+
+
+def window_label(window):
+    mins = window["minutes"]
+    if not mins:
+        return window["slot"].title()
+    if mins == 10080:
+        return "Weekly"
+    for unit, factor in (("d", 1440), ("h", 60), ("m", 1)):
+        if mins % factor == 0:
+            return f"{mins // factor}{unit}"
+
+
+def reset_time(stamp):
+    if stamp is None:
+        return "unknown"
+    try:
+        return datetime.fromtimestamp(stamp).strftime("%d %b %H:%M")
+    except (ValueError, OSError, OverflowError, TypeError):
+        return "unknown"
+
+
+def clean(value):
+    return "".join(c for c in str(value) if c.isprintable())
+
+
+def dashboard(rows, show_email):
+    now = datetime.now().astimezone()
+    count = sum(row["login"] == "signed in" for row in rows)
+    print(f"Codex accounts   {count}/{len(rows)} signed in   {now:%d %b %H:%M %Z}   * default")
+    print()
+    width = shutil.get_terminal_size().columns
+    for row in rows:
+        label = ("* " if row["default"] else "  ") + row["name"]
+        plan = clean(row["plan"] or "").replace("_", " ").title()
+        title = f"{label:<13}  {row['login']:<10}  {plan}"
+        if show_email and row["login"] == "signed in":
+            title += "  " + clean(row.get("email") or "(email unavailable)")
+        if row["login"] == "signed out":
+            title += f"  Run cdx {row['name']} to sign in"
+        print(title.rstrip())
+        if row.get("ordinary_usage_allowed") is False:
+            print("    Included usage blocked")
+        for bucket in row["limits"]:
+            prefix = "" if bucket["id"] == "codex" else clean(bucket["id"]) + "  "
+            for w in bucket["windows"]:
+                left = w["left_percent"]
+                bar = ""
+                if width >= 70:
+                    filled = min(16, max(0, round(left * 16 / 100)))
+                    bar = "[" + "=" * filled + "-" * (16 - filled) + "]  "
+                print(
+                    f"    {prefix}{window_label(w):<9} {bar}{left:>3g}% left   Resets {reset_time(w['resets_at'])}"
+                )
+            if bucket["reached"]:
+                print(f"    {prefix}{clean(bucket['reached']).replace('_', ' ').capitalize()}")
+            elif bucket["spend_blocked"]:
+                print(f"    {prefix}Spend limit reached")
+            if bucket["credits"] is not None:
+                print(f"    {prefix}Credits  {clean(bucket['credits'])}")
+        if row.get("reset_credits"):
+            print(f"    Limit resets available  {row['reset_credits']}")
+        if row["error"]:
+            print(f"    {row['error']}")
+
+
+def report(args, names, primary, active, include_limits):
+    as_json = "--json" in args
+    show_email = "--no-email" not in args and (not as_json or "--email" in args)
+    if "--no-email" in args and "--email" in args:
+        fail("Choose either --email or --no-email.")
+    targets = [arg for arg in args if arg not in ("--json", "--email", "--no-email")]
+    if not include_limits and targets:
+        fail("Usage: cdx list [--no-email] [--json]")
+    if len(targets) > 1 or any(arg.startswith("-") for arg in targets):
+        fail("Usage: cdx status [NAME] [--email | --no-email] [--json]")
+    if targets and validate(targets[0]) not in names:
+        fail(f"Unknown account '{targets[0]}'. Run cdx list.")
+    ordered = targets or [primary] + sorted(set(names) - {primary}, key=sort_key)
+    rows = report_accounts(
+        [(name, names[name]) for name in ordered], active, show_email, include_limits
+    )
+    if as_json:
+        print(json.dumps(rows, indent=2))
+    else:
+        dashboard(rows, show_email)
+    if targets and rows[0]["login"] != "signed in":
+        sys.exit(1)
+
+
+def main(args):
+    if args and args[0] in ("help", "-h", "--help"):
+        print(HELP)
+        return
+    if args == ["--version"]:
+        print(f"cdx {VERSION}")
+        return
+    if not shutil.which("codex"):
+        fail("Install the Codex CLI and put codex on PATH first.")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ACCOUNTS.mkdir(mode=0o700, exist_ok=True)
+    # Serialize short registry updates across tabs. The lock closes on exec.
+    lock = os.open(ROOT / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    data = load()
+    names, active = data["accounts"], data["default"]
+    primary = next(name for name, key in names.items() if key == "main")
+    cmd, *rest = args or [active]
+
+    def lookup(name):
+        if validate(name) not in names:
+            fail(f"Unknown account '{name}'. Run cdx list or cdx add {name}.")
+        return environment(names[name])
+
+    def available(name, old=None):
+        if validate(name) in names:
+            fail(f"'{name}' already exists. Run cdx {name} to open it.")
+        if name == "main" and old != primary:
+            fail(f"main is reserved for your original login. Run cdx rename {primary} main.")
+
+    if cmd in ("status", "list", "ls"):
+        os.close(lock)
+        report(rest, names, primary, active, include_limits=cmd == "status")
+        return
+    if cmd == "rename":
+        if len(rest) != 2:
+            fail("Usage: cdx rename OLD NEW")
+        old, new = rest
+        lookup(old)
+        available(new, old)
+        names[new] = names.pop(old)
+        if active == old:
+            data["default"] = new
+        save(data)
+        print(f"Renamed {old} to {new}. Open with cdx {new}.")
+        return
+    if cmd in ("remove", "rm"):
+        if len(rest) != 1:
+            fail("Usage: cdx remove NAME")
+        name = rest[0]
+        env = lookup(name)
+        if name == primary:
+            fail("Your original account is protected. You can rename it or sign out.")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        answer = input(f"Sign out and remove '{name}'? Local history will stay on disk. [y/N] ")
+        if answer.lower().strip() not in ("yes", "y"):
+            print("Cancelled.")
+            return
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = load()
+        if current != data:
+            fail("Accounts changed in another tab. Check cdx list and retry.")
+        if status(env) != "signed out":
+            if subprocess.call(["codex", "--no-daemon", "logout"], env=env):
+                fail("Sign-out failed. The shortcut was kept.")
+        del names[name]
+        if active == name:
+            data["default"] = primary
+        save(data)
+        print(f"Removed {name}. Local files kept in {env['CODEX_HOME']}.")
+        return
+    if cmd == "use":
+        if len(rest) != 1:
+            fail("Usage: cdx use NAME")
+        name = rest[0]
+        if status(lookup(name)) != "signed in":
+            fail(f"Could not confirm login. Run cdx status {name} or cdx login {name}.")
+        data["default"] = name
+        save(data)
+        print(f"Default for cdx is now {name}.")
+        return
+    if cmd in ("add", "login"):
+        flags = []
+        if rest[-1:] == ["--device-auth"]:
+            flags.append(rest.pop())
+        if cmd == "add" and not rest:
+            number = 2
+            while str(number) in names:
+                number += 1
+            rest = [str(number)]
+        if len(rest) != 1:
+            fail(f"Usage: cdx {cmd} NAME [--device-auth]")
+        name = rest[0]
+        if cmd == "add":
+            available(name)
+            names[name] = create(name)
+            save(data)
+        options = ["login", *flags]
+    elif cmd == "logout":
+        if len(rest) != 1:
+            fail("Usage: cdx logout NAME")
+        name, options = rest[0], ["logout"]
+    else:
+        name, options = (active, args) if cmd.startswith("-") else (cmd, rest)
+    env = lookup(name)
+    os.close(lock)
+    if cmd in ("add", "login"):
+        print(f"Sign in for '{name}'. Then open it with cdx {name}.", flush=True)
+    elif not options and status(env) == "signed out":
+        print(
+            f"Sign in to ChatGPT for '{name}'. Check the browser account before continuing.",
+            flush=True,
+        )
+        result = subprocess.call(["codex", "--no-daemon", "login"], env=env)
+        if result:
+            sys.exit(result)
+    os.execvpe("codex", ["codex", "--no-daemon", *options], env)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except subprocess.TimeoutExpired:
+        fail("Login check timed out. Retry cdx status.")
+    except (KeyError, StopIteration, TypeError, AttributeError):
+        fail(f"Invalid profile registry at {STATE}. Check the file before continuing.")
+    except (OSError, ValueError) as error:
+        fail(str(error))
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)
