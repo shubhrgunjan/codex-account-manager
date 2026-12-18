@@ -1,11 +1,14 @@
 """End-to-end tests. A temporary HOME and fake Codex replace all real accounts."""
 
+import fcntl
 import json
 import os
+import pty
 import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -28,6 +31,7 @@ class ManagerTests(unittest.TestCase):
             CODEX_API_KEY="placeholder",
             CODEX_ACCESS_TOKEN="placeholder",
         )
+        self.env.pop("CDX_LOCAL_ONLY", None)
         fake = self.base / "codex"
         shutil.copyfile(HERE / "fake_codex.py", fake)
         fake.chmod(0o700)
@@ -49,6 +53,119 @@ class ManagerTests(unittest.TestCase):
         )
         self.assertEqual(p.returncode == 0, ok, (args, p))
         return p.stdout + p.stderr
+
+    def rollout(self, home, sid, directory=None, source="cli", title="Printer dashboard"):
+        folder = home / "sessions/2026/01/02"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"rollout-2026-01-02T03-04-05-{sid}.jsonl"
+        meta = dict(id=sid, cwd=str(directory or self.base), source=source)
+        path.write_text(json.dumps(dict(type="session_meta", payload=meta)) + "\n")
+        with (home / "session_index.jsonl").open("a") as index:
+            index.write(json.dumps(dict(id=sid, thread_name=title)) + "\n")
+        return path
+
+    def test_shared_resume_and_return(self):
+        self.cli("login", "2")
+        self.cli("login", "3")
+        two, three = self.accounts / "2", self.accounts / "3"
+        sid = str(uuid.uuid4())
+        original = self.rollout(two, sid)
+        (two / "auth.json").write_text("private")
+        (two / "config.toml").write_text("private")
+        other = self.rollout(two, str(uuid.uuid4()))
+        self.cli("rename", "2", "work")
+        self.assertIn("[work]", self.cli("3", "resume", "--list"))
+        self.assertFalse((three / "sessions").exists())
+        args = ["resume", sid, "keep prompt intact"]
+        self.assertEqual(json.loads(self.cli("3", *args)), [str(three), args])
+        copy = three / original.relative_to(two)
+        self.assertEqual(copy.read_bytes(), original.read_bytes())
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((three / other.relative_to(two)).exists())
+        self.assertFalse((three / "auth.json").exists())
+        self.assertNotIn("private", (three / "config.toml").read_text())
+        with copy.open("a") as f:
+            f.write('{"turn": 1}\n')
+        self.assertNotEqual(original.read_bytes(), copy.read_bytes())
+        self.assertEqual(self.cli("resume", "--list").count(sid), 1)
+        self.cli("work", "resume", sid)
+        self.assertEqual(original.read_bytes(), copy.read_bytes())
+        self.assertEqual((two / "signed-in").read_text(), "2")
+
+    def test_directory_filter_and_last(self):
+        self.cli("login", "2")
+        sid, elsewhere, batch = (str(uuid.uuid4()) for _ in range(3))
+        source = self.rollout(self.main, sid, source="vscode")
+        self.rollout(self.main, elsewhere, self.root, title="Different folder")
+        self.rollout(self.main, batch, source="exec")
+        listing = self.cli("2", "resume", "--list")
+        self.assertIn(sid, listing)
+        self.assertNotIn(elsewhere, listing)
+        self.assertNotIn(batch, listing)
+        self.assertIn(batch, self.cli("2", "resume", "--list", "--include-non-interactive"))
+        self.assertIn(elsewhere, self.cli("2", "resume", "--list", "--all"))
+        self.assertIn(elsewhere, self.cli("2", "-C", str(self.root), "resume", "--list"))
+        self.assertEqual(json.loads(self.cli("2", "resume", "--last"))[1], ["resume", sid])
+        self.assertTrue((self.accounts / "2" / source.relative_to(self.main)).exists())
+        self.assertEqual(json.loads(self.cli("2", "fork", "Printer dashboard"))[1], ["fork", sid])
+
+    def test_picker_and_directory_after_id(self):
+        self.cli("login", "2")
+        sid = str(uuid.uuid4())
+        self.rollout(self.main, sid)
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b"1\n")
+            result = subprocess.run(
+                [CDX, "2", "resume"], env=self.env, cwd=self.base, stdin=slave,
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertIn("Printer dashboard", result.stdout)
+        self.assertIn(json.dumps(["resume", sid]), result.stdout)
+        other = str(uuid.uuid4())
+        path = self.rollout(self.main, other, self.root)
+        self.cli("2", "resume", other, "-C", str(self.root))
+        self.assertTrue((self.accounts / "2" / path.relative_to(self.main)).exists())
+
+    def test_conflicts_and_busy_threads(self):
+        self.cli("login", "2")
+        sid = str(uuid.uuid4())
+        first = self.rollout(self.main, sid)
+        locks = self.main / "thread-writer-locks"
+        locks.mkdir()
+        with (locks / f"{sid}.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("open in main", self.cli("2", "resume", sid, ok=False))
+        self.assertFalse((self.accounts / "2/sessions").exists())
+        second = self.rollout(self.accounts / "2", sid)
+        for i, path in enumerate((first, second)):
+            with path.open("a") as f:
+                f.write(json.dumps({"branch": i}) + "\n")
+        before = [p.read_bytes() for p in (first, second)]
+        self.assertIn("Conflicting histories", self.cli("2", "resume", sid, ok=False))
+        self.assertEqual([p.read_bytes() for p in (first, second)], before)
+        self.env["CDX_LOCAL_ONLY"] = "1"
+        self.assertEqual(json.loads(self.cli("2", "resume", sid))[1], ["resume", sid])
+
+    def test_malformed_files_symlinks_and_passthrough(self):
+        self.cli("login", "2")
+        sid = str(uuid.uuid4())
+        path = self.rollout(self.main, sid)
+        bad = self.rollout(self.main, str(uuid.uuid4()))
+        bad.write_text("{")
+        with (self.main / "session_index.jsonl").open("a") as index:
+            index.write("invalid")
+        self.assertIn(sid, self.cli("2", "resume", "--list"))
+        for args in (["resume", "--help"], ["resume", "--cloud", sid], ["exec", "resume this"]):
+            self.assertEqual(json.loads(self.cli("2", *args))[1], args)
+        target = self.accounts / "2/sessions"
+        self.assertFalse(target.exists())
+        target.symlink_to(self.base, target_is_directory=True)
+        self.assertIn("symlink", self.cli("2", "resume", sid, ok=False))
+        self.assertFalse((self.base / path.relative_to(self.main / "sessions")).exists())
 
     def test_privacy_and_identity(self):
         self.cli("add", "work")

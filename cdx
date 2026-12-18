@@ -12,10 +12,11 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ROOT = Path.home() / ".local/share/cdx"
 ACCOUNTS = ROOT / "accounts"
 STATE = ROOT / "profiles.json"
@@ -37,6 +38,9 @@ HELP = """cdx  •  ChatGPT accounts for the Codex CLI
   cdx main                       Open your original Codex account
   cdx 2                          Sign in on first use, then open account 2
   cdx NAME [CODEX_ARGS...]       Launch a named account, e.g. cdx 3 resume
+  cdx NAME resume                Pick a chat in this directory across accounts
+  cdx NAME resume --list         List shared chats and IDs without opening one
+  cdx NAME resume ID             Continue a shared chat with the selected login
   cdx list [--no-email]          List logins and the default (*) without limits
   cdx add [NAME] [--device-auth] Add a name or the next free number from 2
   cdx rename OLD NEW             Rename a shortcut, e.g. cdx rename 2 work
@@ -53,7 +57,8 @@ Start with main, 2, 3, 4 and 5. Names can contain letters, numbers, _ and -.
 Rename keeps settings, history and the default. Removal keeps local files
 under ~/.local/share/cdx/accounts. Reusing the name starts a fresh profile.
 The original ~/.codex account can be renamed but cannot be removed.
-Plain codex stays unchanged. Choose the intended account in the browser."""
+CDX_LOCAL_ONLY=1 disables shared lookup for this launch. Plain codex stays
+unchanged. Choose the intended account in the browser."""
 
 
 def fail(message):
@@ -388,6 +393,254 @@ def report(args, names, primary, active, include_limits):
         sys.exit(1)
 
 
+# Rollouts are append-only JSONL. Codex rebuilds its own local indexes on
+# resume by ID. Its native picker may filter even local files by creator.
+SESSION_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+
+
+@dataclass(frozen=True)
+class Chat:
+    profile: str
+    home: Path
+    path: Path
+    cwd: Path
+    title: str
+    modified: int
+    size: int
+
+
+def session_titles(home):
+    titles = {}
+    index = home / "session_index.jsonl"
+    if index.is_file() and not index.is_symlink():
+        with index.open("rb") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    titles[row["id"]] = clean(row["thread_name"])[:100]
+                except (ValueError, TypeError, KeyError):
+                    continue
+    return titles
+
+
+def chats(names, cwd, include_exec, only=None):
+    grouped = {}
+    for name, key in names.items():
+        home = Path(environment(key)["CODEX_HOME"])
+        sessions = home / "sessions"
+        if not sessions.is_dir() or sessions.is_symlink():
+            continue
+        titles = {} if only else session_titles(home)
+        resolved = home.resolve()
+        pattern = f"????/??/??/rollout-*-{only}.jsonl" if only else "????/??/??/rollout-*.jsonl"
+        for path in sessions.glob(pattern):
+            try:
+                if path.resolve() != resolved / path.relative_to(home) or not path.is_file():
+                    continue
+                with path.open("rb") as f:
+                    header = json.loads(f.readline(4 * 1024 * 1024))
+                meta = header["payload"]
+                sid = meta["id"]
+                if (
+                    header["type"] != "session_meta"
+                    or not SESSION_ID.fullmatch(sid)
+                    or not path.name.endswith(f"-{sid}.jsonl")
+                ):
+                    continue
+                source = meta.get("source", "cli")
+                if source not in ("cli", "vscode", {"custom": "atlas"}, {"custom": "chatgpt"}):
+                    if not (include_exec and source == "exec"):
+                        continue
+                directory = Path(meta["cwd"])
+                if not directory.is_absolute() or (cwd and directory.resolve() != cwd):
+                    continue
+                stat = path.stat()
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                # Includes partial first records from sessions just starting up.
+                continue
+            chat = Chat(
+                name, home, path, directory, titles.get(sid, ""), stat.st_mtime_ns, stat.st_size
+            )
+            grouped.setdefault(sid, []).append(chat)
+    for copies in grouped.values():
+        copies.sort(key=lambda c: (c.size, c.modified), reverse=True)
+    return sorted(grouped.items(), key=lambda pair: pair[1][0].modified, reverse=True)
+
+
+def pick_chat(rows, show_dir, list_only):
+    for i, (sid, copies) in enumerate(rows, 1):
+        chat = copies[0]
+        when = datetime.fromtimestamp(chat.modified / 1e9).strftime("%Y-%m-%d %H:%M")
+        title = next((c.title for c in copies if c.title), "(untitled)")
+        profiles = ", ".join(c.profile + (" (open)" if busy(sid, c) else "") for c in copies)
+        suffix = f"  {clean(chat.cwd)}" if show_dir else ""
+        print(f"{i:>3}  {when}  [{profiles}]  {title}{suffix}\n     {sid}")
+    if not rows:
+        print("No saved chats found.")
+    if list_only or not rows:
+        sys.exit(0)
+    answer = input("Resume chat number (Enter to cancel): ").strip()
+    if not answer:
+        sys.exit(0)
+    if not answer.isdecimal() or not 1 <= int(answer) <= len(rows):
+        fail("Invalid chat number.")
+    return rows[int(answer) - 1][0]
+
+
+def busy(sid, chat):
+    # Codex removes its writer lock when a thread closes. Never unlink it.
+    lock = chat.home / "thread-writer-locks" / f"{sid}.lock"
+    try:
+        with lock.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        return True
+    return False
+
+
+def check_idle(sid, chat):
+    if busy(sid, chat):
+        fail(f"Chat is open in {chat.profile}. Close it before switching accounts.")
+    stat = chat.path.stat()
+    if (stat.st_mtime_ns, stat.st_size) != (chat.modified, chat.size):
+        fail("Chat changed during transfer. Retry when it is idle.")
+
+
+def is_prefix(shorter, longer):
+    with shorter.open("rb") as left, longer.open("rb") as right:
+        while block := left.read(1024 * 1024):
+            if block != right.read(len(block)):
+                return False
+    return True
+
+
+def share_chat(sid, names, target, cwd, include_exec):
+    # Serialize cdx resumes for this ID only. Inherit the lock through exec.
+    lock = os.open(ROOT / f"{sid}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fail("This chat is already open in cdx. Close it before switching accounts.")
+    os.set_inheritable(lock, True)
+    # A picker can stay open while another profile adds turns or a new copy.
+    rows = chats(names, cwd, include_exec, only=sid)
+    if not rows:
+        fail("Chat is no longer available. Reopen the picker.")
+    copies = rows[0][1]
+    source = copies[0]
+    local = next((c for c in copies if c.home == target), None)
+    for chat in copies:
+        check_idle(sid, chat)
+        if chat != source and not is_prefix(chat.path, source.path):
+            fail(
+                f"Conflicting histories for {sid}. No files changed. "
+                "Use CDX_LOCAL_ONLY=1 to open a local copy."
+            )
+    if local and local.size == source.size:
+        return
+
+    dest = local.path if local else target / source.path.relative_to(source.home)
+    target.mkdir(mode=0o700, exist_ok=True)
+    parent = target
+    for part in dest.parent.relative_to(target).parts:
+        parent = parent / part
+        parent.mkdir(mode=0o700, exist_ok=True)
+        if parent.is_symlink():
+            fail("Refusing to write through a symlink in sessions.")
+    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+        try:
+            with source.path.open("rb") as src:
+                shutil.copyfileobj(src, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            for chat in copies:
+                check_idle(sid, chat)
+            os.utime(temp, ns=(source.modified, source.modified))
+            if local:
+                os.replace(temp, dest)
+            else:
+                os.link(temp, dest)  # Never overwrite an unrecognized file.
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+# Options taking a separate argument must not be mistaken for a session ID.
+VALUE_FLAGS = {
+    "-C", "--cd", "-c", "--config", "--enable", "--disable", "-i", "--image",
+    "-m", "--model", "--local-provider", "-p", "--profile", "-s", "--sandbox",
+    "-a", "--ask-for-approval", "--add-dir", "--env",
+}
+
+
+def shared_resume(options, names, target):
+    if os.environ.get("CDX_LOCAL_ONLY") == "1" or not {"resume", "fork"}.intersection(options):
+        return options
+    cwd = Path.cwd()
+    action = positional = None
+    flags = set()
+    args = iter(enumerate(options))
+    for i, arg in args:
+        flag, _, value = arg.partition("=")
+        if flag in ("-h", "--help", "-V", "--version", "--cloud", "--remote", "--"):
+            return options
+        if flag.startswith("-"):
+            flags.add(flag)
+            if flag in VALUE_FLAGS and "=" not in arg:
+                _, value = next(args, (None, None))
+                if value is None:
+                    return options
+            if flag in ("-C", "--cd"):
+                cwd = Path(value).resolve()
+            elif arg.startswith("-C"):
+                cwd = Path(arg[2:]).resolve()
+        elif action is None:
+            if arg not in ("resume", "fork"):
+                return options
+            action = i
+        elif positional is None:
+            positional = i
+    if action is None:
+        return options
+
+    if "--all" in flags:
+        cwd = None
+    include_exec = "--include-non-interactive" in flags
+    query = options[positional] if positional is not None else None
+    if query and SESSION_ID.fullmatch(query) and not {"--last", "--list"} & flags:
+        if not chats(names, cwd, include_exec, only=query):
+            return options
+        sid = query
+    else:
+        rows = chats(names, cwd, include_exec)
+        if "--list" in flags:
+            pick_chat(rows, cwd is None, True)
+        if not rows:
+            return options
+        options = options.copy()
+        if "--last" in flags:
+            sid = rows[0][0]
+            options.remove("--last")
+            options.insert(action + 1, sid)
+        elif query:
+            matches = [sid for sid, cs in rows if any(c.title == query for c in cs)]
+            if not matches:
+                return options
+            if len(matches) > 1:
+                fail("Multiple chats have this name. Use the ID from resume --list.")
+            sid = matches[0]
+            options[positional] = sid
+        else:
+            if not sys.stdin.isatty():
+                return options
+            sid = pick_chat(rows, cwd is None, False)
+            options.append(sid)
+    share_chat(sid, names, target, cwd, include_exec)
+    return options
+
+
 def main(args):
     if args and args[0] in ("help", "-h", "--help"):
         print(HELP)
@@ -486,6 +739,8 @@ def main(args):
             names[name] = create(name)
             save(data)
         options = ["login", *flags]
+    elif cmd in ("resume", "fork") and cmd not in names:
+        name, options = active, args
     elif cmd == "logout":
         if len(rest) != 1:
             fail("Usage: cdx logout NAME")
@@ -504,6 +759,7 @@ def main(args):
         result = subprocess.call(["codex", "--no-daemon", "login"], env=env)
         if result:
             sys.exit(result)
+    options = shared_resume(options, names, Path(env["CODEX_HOME"]))
     os.execvpe("codex", ["codex", "--no-daemon", *options], env)
 
 
