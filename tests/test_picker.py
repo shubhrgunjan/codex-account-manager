@@ -17,7 +17,7 @@ class PickerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
+        self.home = Path(temp.name).resolve()
         env = patch.dict(os.environ, HOME=str(self.home), CDX_CWD_ONLY="")
         env.start()
         self.addCleanup(env.stop)
