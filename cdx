@@ -7,16 +7,18 @@ import os
 import re
 import select
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ROOT = Path.home() / ".local/share/cdx"
 ACCOUNTS = ROOT / "accounts"
 STATE = ROOT / "profiles.json"
@@ -38,7 +40,7 @@ HELP = """cdx  •  ChatGPT accounts for the Codex CLI
   cdx main                       Open your original Codex account
   cdx 2                          Sign in on first use, then open account 2
   cdx NAME [CODEX_ARGS...]       Launch a named account, e.g. cdx 3 resume
-  cdx NAME resume                Pick a chat in this directory across accounts
+  cdx NAME resume                Pick across all accounts and directories
   cdx NAME resume --list         List shared chats and IDs without opening one
   cdx NAME resume ID             Continue a shared chat with the selected login
   cdx list [--no-email]          List logins and the default (*) without limits
@@ -57,7 +59,8 @@ Start with main, 2, 3, 4 and 5. Names can contain letters, numbers, _ and -.
 Rename keeps settings, history and the default. Removal keeps local files
 under ~/.local/share/cdx/accounts. Reusing the name starts a fresh profile.
 The original ~/.codex account can be renamed but cannot be removed.
-CDX_LOCAL_ONLY=1 disables shared lookup for this launch. Plain codex stays
+Local /resume shows all profiles and folders. CDX_CWD_ONLY=1 restricts it to this folder.
+CDX_LOCAL_ONLY=1 skips the local picker bridge. Plain codex stays
 unchanged. Choose the intended account in the browser."""
 
 
@@ -516,14 +519,24 @@ def is_prefix(shorter, longer):
     return True
 
 
-def share_chat(sid, names, target, cwd, include_exec):
+def share_chat(sid, names, target, cwd, include_exec, *, inherit=True):
     # Serialize cdx resumes for this ID only. Inherit the lock through exec.
     lock = os.open(ROOT / f"{sid}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        os.close(lock)
         fail("This chat is already open in cdx. Close it before switching accounts.")
-    os.set_inheritable(lock, True)
+    try:
+        if inherit:
+            os.set_inheritable(lock, True)
+        copy_idle_chat(sid, names, target, cwd, include_exec)
+    finally:
+        if not inherit:
+            os.close(lock)
+
+
+def copy_idle_chat(sid, names, target, cwd, include_exec):
     # A picker can stay open while another profile adds turns or a new copy.
     rows = chats(names, cwd, include_exec, only=sid)
     if not rows:
@@ -569,9 +582,25 @@ def share_chat(sid, names, target, cwd, include_exec):
 
 # Options taking a separate argument must not be mistaken for a session ID.
 VALUE_FLAGS = {
-    "-C", "--cd", "-c", "--config", "--enable", "--disable", "-i", "--image",
-    "-m", "--model", "--local-provider", "-p", "--profile", "-s", "--sandbox",
-    "-a", "--ask-for-approval", "--add-dir", "--env",
+    "-C",
+    "--cd",
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "-i",
+    "--image",
+    "-m",
+    "--model",
+    "--local-provider",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "--add-dir",
+    "--env",
 }
 
 
@@ -605,7 +634,9 @@ def shared_resume(options, names, target):
     if action is None:
         return options
 
-    if "--all" in flags:
+    if "--all" in flags or (
+        os.getenv("CDX_CWD_ONLY") != "1" and "--last" not in flags and not {"-C", "--cd"} & flags
+    ):
         cwd = None
     include_exec = "--include-non-interactive" in flags
     query = options[positional] if positional is not None else None
@@ -639,6 +670,331 @@ def shared_resume(options, names, target):
             options.append(sid)
     share_chat(sid, names, target, cwd, include_exec)
     return options
+
+
+def history_db(home):
+    files = [p for p in home.glob("state_*.sqlite") if p.stem[6:].isdigit()]
+    return max(files, key=lambda p: int(p.stem[6:]), default=None)
+
+
+def indexed_ids():
+    # Codex owns its SQLite schema. Only consult the index to find older
+    # profile-local transcripts missing from the shared store.
+    db = history_db(Path.home() / ".codex")
+    if not db:
+        return set()
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            return {r[0] for r in conn.execute("SELECT id FROM threads")}
+    except sqlite3.Error:
+        return None
+
+
+def picker_params(params, cwd, options):
+    # Don't turn a request for a child, a named section or a specific set of
+    # IDs into an unrestricted list. Preserve pagination, archive and search.
+    if any(
+        params.get(k) is not None
+        for k in (
+            "sectionId",
+            "ancestorThreadId",
+            "parentThreadId",
+            "includedThreadIds",
+            "attachedToThreadId",
+        )
+    ) or any(s.startswith("subAgent") for s in params.get("sourceKinds") or []):
+        return None
+    sources = ["cli", "vscode", "appServer"]
+    if "--include-non-interactive" in options:
+        sources.append("exec")
+    local = os.getenv("CDX_CWD_ONLY") == "1" and "--all" not in options
+    return dict(
+        params,
+        currentAccountOnly=False,
+        useStateDbOnly=True,
+        modelProviders=[],
+        sourceKinds=sources,
+        cwd=str(cwd) if local else None,
+    )
+
+
+def legacy_rows(names, params):
+    """Offer sessions saved by older cdx versions outside the shared index."""
+    if params.get("cursor") or params.get("archived"):
+        return []
+    homes = {
+        name: key
+        for name, key in names.items()
+        if key != "main" and (ACCOUNTS / key).is_dir() and not (ACCOUNTS / key).is_symlink()
+    }
+    if not any((ACCOUNTS / key / "sessions").is_dir() for key in homes.values()):
+        return []
+    indexed = indexed_ids()
+    if indexed is None:
+        return []
+    exclude = indexed.union(params.get("excludedThreadIds") or [])
+    cwd = Path(params["cwd"]) if params.get("cwd") else None
+    search = (params.get("searchTerm") or "").casefold()
+    rows = []
+    for sid, copies in chats(homes, cwd, "exec" in params["sourceKinds"]):
+        if sid in exclude:
+            continue
+        c = copies[0]
+        title = c.title or sid
+        if search not in title.casefold():
+            continue
+        stamp = c.modified // 10**9
+        rows.append(
+            dict(
+                id=sid,
+                sessionId=sid,
+                projectId=None,
+                name=title,
+                preview=title,
+                cwd=str(c.cwd),
+                createdAt=stamp,
+                updatedAt=stamp,
+                cliVersion="",
+                modelProvider="openai",
+                ephemeral=False,
+                turns=[],
+                status={"type": "notLoaded"},
+                source="cli",
+                path=str(c.path),
+            )
+        )
+    return rows
+
+
+def label_rows(result, extra):
+    # The remote TUI omits its CWD column. Label only the picker response,
+    # never rename a real thread or change its resume metadata.
+    rows = result["data"]
+    seen = {row["id"] for row in rows}
+    rows.extend(r for r in extra if r["id"] not in seen)
+    for row in rows:
+        folder = Path(row["cwd"])
+        try:
+            label = str(Path("~") / folder.relative_to(Path.home()))
+        except ValueError:
+            label = str(folder)
+        title = row.get("name") or row.get("preview") or row["id"]
+        row["name"] = f"[{clean(label)}] {title}"
+
+
+def restore_legacy(sid, names, target):
+    if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+        return
+    ids = indexed_ids()
+    if ids is None or sid in ids:
+        return
+    if chats(names, None, True, only=sid):
+        share_chat(sid, names, target, None, True, inherit=False)
+
+
+async def bridge(env, options, dbdir, names):
+    import asyncio
+
+    try:
+        from websockets.legacy.server import unix_serve
+    except ImportError:
+        fail(
+            "The shared picker requires websockets. See README installation instructions or run CDX_LOCAL_ONLY=1 cdx."
+        )
+
+    cwd = Path.cwd()
+    for i, arg in enumerate(options):
+        if arg in ("-C", "--cd") and i + 1 < len(options):
+            cwd = Path(options[i + 1]).resolve()
+        elif arg.startswith("--cd="):
+            cwd = Path(arg[5:]).resolve()
+        elif arg.startswith("-C") and len(arg) > 2:
+            cwd = Path(arg[2:]).resolve()
+
+    with tempfile.TemporaryDirectory(prefix="cdx-", dir="/tmp") as tmp:
+        sock = tmp + "/c"
+
+        async def handle(ws, *args):
+            p = await asyncio.create_subprocess_exec(
+                "codex",
+                "--no-daemon",
+                "-c",
+                f"sqlite_home={json.dumps(str(dbdir))}",
+                "app-server",
+                "--stdio",
+                env=env,
+                cwd=cwd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=128 * 1024 * 1024,
+            )
+
+            pending = {}
+
+            async def send():
+                async for msg in ws:
+                    if isinstance(msg, bytes):
+                        msg = msg.decode()
+                    req = json.loads(msg)
+                    method = req.get("method")
+                    params = req.get("params") or {}
+                    if method == "thread/list":
+                        updated = picker_params(params, cwd, options)
+                        if updated is not None:
+                            req["params"] = updated
+                            pending[req["id"]] = updated
+                            msg = json.dumps(req)
+                    elif method in ("thread/read", "thread/resume", "thread/fork"):
+                        try:
+                            await asyncio.to_thread(
+                                restore_legacy,
+                                params.get("threadId"),
+                                names,
+                                Path(env["CODEX_HOME"]),
+                            )
+                        except (SystemExit, OSError) as exc:
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "id": req["id"],
+                                        "error": {"code": -32000, "message": str(exc)},
+                                    }
+                                )
+                            )
+                            continue
+                    p.stdin.write(msg.encode() + b"\n")
+                    await p.stdin.drain()
+
+            async def receive():
+                while line := await p.stdout.readline():
+                    msg = line.decode().strip()
+                    if pending:
+                        response = json.loads(msg)
+                        if "method" not in response and response.get("id") in pending:
+                            params = pending.pop(response["id"])
+                            if "result" in response:
+                                extra = await asyncio.to_thread(legacy_rows, names, params)
+                                label_rows(response["result"], extra)
+                                msg = json.dumps(response)
+                    await ws.send(msg)
+
+            tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                p.stdin.close()
+                try:
+                    await asyncio.wait_for(p.wait(), 2)
+                except asyncio.TimeoutError:
+                    p.kill()
+                    await p.wait()
+
+        async with unix_serve(
+            handle, sock, max_size=128 * 1024 * 1024, ping_interval=None, close_timeout=1
+        ):
+            cli = await asyncio.create_subprocess_exec(
+                "codex", "--remote", "unix://" + sock, *options, env=env
+            )
+            return await cli.wait()
+
+
+def shared_db(target):
+    main = Path.home() / ".codex"
+    main.mkdir(exist_ok=True, mode=0o700)
+    if target == main:
+        return main
+    locks = main / "thread-writer-locks"
+    locks.mkdir(exist_ok=True, mode=0o700)
+    local = target / "thread-writer-locks"
+    if not local.is_symlink():
+        try:
+            if local.exists():
+                local.rmdir()  # Only replace an empty lock directory.
+            local.symlink_to(locks, target_is_directory=True)
+        except FileExistsError:
+            pass
+        except OSError:
+            fail(f"Close active Codex sessions and check {local} before sharing history.")
+    if local.resolve() != locks.resolve():
+        fail(f"Unexpected writer lock directory {local}")
+    dbdir = target / "cdx-history"
+    dbdir.mkdir(exist_ok=True, mode=0o700)
+    if dbdir.is_symlink():
+        fail("Refusing to use an unexpected history directory.")
+    # Reserve paths for the current Codex version even on a clean installation.
+    # SQLite resolves a symlink to its canonical file and WAL.
+    for default in (
+        "state_5.sqlite",
+        "thread_history_1.sqlite",
+        "turn_metadata_1.sqlite",
+        "goals_1.sqlite",
+    ):
+        if not (main / default).exists():
+            (main / default).touch(mode=0o600, exist_ok=True)
+    for pattern in (
+        "state_*.sqlite",
+        "thread_history_*.sqlite",
+        "turn_metadata_*.sqlite",
+        "goals_*.sqlite",
+    ):
+        for db in main.glob(pattern):
+            dest = dbdir / db.name
+            if not dest.is_symlink():
+                try:
+                    dest.symlink_to(db)
+                except FileExistsError:
+                    pass
+            if not dest.is_symlink() or dest.readlink() != db:
+                fail(f"Unexpected history file {dest}")
+    return dbdir
+
+
+def is_ui(options):
+    if os.environ.get("CDX_LOCAL_ONLY") == "1" or not sys.stdin.isatty() or not sys.stdout.isatty():
+        return False
+    if any(
+        a.split("=")[0] in ("--cloud", "--remote", "--help", "-h", "--version", "-V", "--list")
+        for a in options
+    ):
+        return False
+    args = iter(options)
+    for a in args:
+        if a in VALUE_FLAGS:
+            next(args, None)
+        elif not a.startswith("-"):
+            return a not in {
+                "login",
+                "logout",
+                "app-server",
+                "exec",
+                "e",
+                "review",
+                "mcp",
+                "plugin",
+                "sandbox",
+                "debug",
+                "features",
+                "completion",
+                "doctor",
+                "update",
+                "remote-control",
+                "exec-server",
+                "agents",
+                "archive",
+                "unarchive",
+                "delete",
+                "queue",
+                "migrate-rollouts",
+                "migrate-nfs-db",
+                "help",
+            }
+    return True
 
 
 def main(args):
@@ -759,6 +1115,10 @@ def main(args):
         result = subprocess.call(["codex", "--no-daemon", "login"], env=env)
         if result:
             sys.exit(result)
+    if is_ui(options):
+        import asyncio
+
+        sys.exit(asyncio.run(bridge(env, options, shared_db(Path(env["CODEX_HOME"])), names)))
     options = shared_resume(options, names, Path(env["CODEX_HOME"]))
     os.execvpe("codex", ["codex", "--no-daemon", *options], env)
 

@@ -32,6 +32,7 @@ class ManagerTests(unittest.TestCase):
             CODEX_ACCESS_TOKEN="placeholder",
         )
         self.env.pop("CDX_LOCAL_ONLY", None)
+        self.env.pop("CDX_CWD_ONLY", None)
         fake = self.base / "codex"
         shutil.copyfile(HERE / "fake_codex.py", fake)
         fake.chmod(0o700)
@@ -100,7 +101,10 @@ class ManagerTests(unittest.TestCase):
         self.rollout(self.main, batch, source="exec")
         listing = self.cli("2", "resume", "--list")
         self.assertIn(sid, listing)
-        self.assertNotIn(elsewhere, listing)
+        self.assertIn(elsewhere, listing)
+        self.env["CDX_CWD_ONLY"]="1"
+        self.assertNotIn(elsewhere,self.cli("2","resume","--list"))
+        self.env.pop("CDX_CWD_ONLY")
         self.assertNotIn(batch, listing)
         self.assertIn(batch, self.cli("2", "resume", "--list", "--include-non-interactive"))
         self.assertIn(elsewhere, self.cli("2", "resume", "--list", "--all"))
