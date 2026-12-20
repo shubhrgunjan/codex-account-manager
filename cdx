@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 ROOT = Path.home() / ".local/share/cdx"
 ACCOUNTS = ROOT / "accounts"
 STATE = ROOT / "profiles.json"
@@ -49,7 +49,7 @@ HELP = """cdx  •  ChatGPT accounts for the Codex CLI
   cdx remove NAME                Sign out and remove a shortcut after confirmation
   cdx use NAME                   Set the default for future cdx launches
   cdx                            Launch the default
-  cdx status [NAME]              Live limits, plans and local reset times for all or one
+  cdx status [NAME]              Live usage, available resets and local reset times
   cdx status --no-email          Hide email addresses for screen sharing
   cdx status --json              JSON with Unix reset times. Add --email to include emails
   cdx login NAME [--device-auth] Sign in again
@@ -289,6 +289,8 @@ def report_accounts(entries, active, show_email, include_limits):
         row = dict(
             name=name, default=name == active, login="unknown", plan=None, limits=[], error=None
         )
+        if include_limits:
+            row["reset_credits"] = None
         try:
             env = environment(key)
             row["login"] = status(env)
@@ -366,8 +368,9 @@ def dashboard(rows, show_email):
                 print(f"    {prefix}Spend limit reached")
             if bucket["credits"] is not None:
                 print(f"    {prefix}Credits  {clean(bucket['credits'])}")
-        if row.get("reset_credits"):
-            print(f"    Limit resets available  {row['reset_credits']}")
+        if "reset_credits" in row:
+            resets = row["reset_credits"]
+            print(f"    Total resets available  {resets if resets is not None else 'unavailable'}")
         if row["error"]:
             print(f"    {row['error']}")
 

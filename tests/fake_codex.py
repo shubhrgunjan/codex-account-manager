@@ -50,7 +50,7 @@ def serve():
                         codex=snap, extra=dict(primary=dict(usedPercent=50, windowDurationMins=60))
                     ),
                     ordinaryUsageAllowed=True,
-                    rateLimitResetCredits=dict(availableCount=2),
+                    rateLimitResetCredits=dict(availableCount=0 if home.name == "zero" else 2),
                 )
         else:
             raise AssertionError(method)

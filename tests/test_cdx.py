@@ -187,6 +187,24 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(rows[0]["email"], "sam@example.com")
         self.cli("status", "--email", "--no-email", ok=False)
 
+    def test_available_resets_per_account(self):
+        self.cli("add", "zero")
+        self.cli("add", "work")  # No reset count reported.
+        self.cli("add", "expired")
+        label = "Total resets available"
+        text = self.cli("status", "--no-email")
+        self.assertEqual(text.count(label), 8)
+        self.assertIn(f"{label}  2", text)
+        self.assertIn(f"{label}  0", self.cli("status", "zero"))
+        self.assertIn(f"{label}  unavailable", self.cli("status", "work"))
+        self.assertNotIn(label, self.cli("list", "--no-email"))
+        rows = json.loads(self.cli("status", "--json"))
+        counts = {row["name"]: row["reset_credits"] for row in rows}
+        self.assertEqual(counts["main"], 2)
+        self.assertEqual(counts["zero"], 0)
+        for name in ("work", "expired", "2"):
+            self.assertIsNone(counts[name])
+
     def test_limits_and_errors(self):
         self.cli("add", "work")
         self.cli("add", "expired", "--device-auth")

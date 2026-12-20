@@ -67,7 +67,7 @@ Close the original session before continuing the same chat elsewhere. The picker
 
 | Command | What it does |
 | --- | --- |
-| `cdx status` | Shows email, plan, remaining limits and local reset times for every account |
+| `cdx status` | Shows email, plan, remaining limits, available resets and local reset times for every account |
 | `cdx status work` | Checks one account |
 | `cdx status --no-email` | Hides email addresses when sharing your screen |
 | `cdx list` | Lists logins and emails without requesting usage limits |
@@ -92,7 +92,9 @@ cdx status --json
 cdx status work --json --email
 ```
 
-JSON omits emails unless you request them. Each row includes `name`, `default`, `login`, `plan`, `limits` and `error`. Each usage window includes `used_percent`, `left_percent` and `resets_at` in Unix seconds when available. Check the error field before interpreting empty limits.
+**Total resets available** shows how many manual limit resets Codex reports for each account. A zero means none remain. If the account is signed out or Codex omits the count, the dashboard shows `unavailable`. The automatic reset times appear beside each usage window.
+
+JSON includes the account total in `reset_credits` and uses `null` when unavailable. JSON omits emails unless you request them. Each row includes `name`, `default`, `login`, `plan`, `limits` and `error`. Each usage window includes `used_percent`, `left_percent` and `resets_at` in Unix seconds when available. Check the error field before interpreting empty limits.
 
 ## Privacy and storage
 
